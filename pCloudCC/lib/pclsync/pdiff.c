@@ -183,6 +183,54 @@ static binresult *get_userinfo_user_pass(psync_socket *sock, const char *usernam
   return ret;
 }
 
+/* Observed 2026-12-26 against the live API and in pCloud's own web client: an
+ * account can be asked for a login code that is *sent by e-mail*. The web client
+ * calls user/sendemailtfamail and then posts login with emailtfacode, and it maps
+ * 1022 to "Incorrect security code". This is not the application-based two factor
+ * flow -- "login" answers 1022 with no TFA token, so tfa_login and
+ * tfa_loginwithrecoverycode, which both require that token, cannot be used at all.
+ * Reproduced on an account with no two factor method enrolled, from an address the
+ * server did not trust: "login" + password answered 1022, and the same call with
+ * emailtfacode answered 0 and returned a session. */
+static binresult *get_login_user_pass_emailcode(psync_socket *sock, const char *username, const char *password,
+                                                const char *code, const char *osversion,
+                                                const char *appversion, const char *deviceid, const char *devicestring){
+  binparam params[]={P_STR("timeformat", "timestamp"),
+                     P_STR("username", username),
+                     P_STR("password", password),
+                     P_STR("emailtfacode", code),
+                     P_BOOL("trustdevice", 1),
+                     P_STR("osversion", osversion),
+                     P_STR("appversion", appversion),
+                     P_STR("deviceid", deviceid),
+                     P_STR("device", devicestring),
+                     P_BOOL("getauth", 1),
+                     P_BOOL("cryptokeyssign", 1),
+                     P_BOOL("getapiserver", 1),
+				     P_BOOL("getlastsubscription", 1),
+                     P_NUM("os", P_OS_ID)};
+  return send_command(sock, "login", params);
+}
+
+/* Asks pCloud to mail a login code. Pre-auth endpoint, called the same way the web
+ * client calls it. The address pCloud writes to is the account's, not necessarily
+ * the string used to log in. Returns the API result, or -1 if it could not be
+ * sent at all. */
+static int request_email_login_code(psync_socket *sock, const char *email){
+  binparam params[]={P_STR("email", email)};
+  binresult *res;
+  uint64_t r;
+  res=send_command(sock, "user/sendemailtfamail", params);
+  if (!res){
+    debug(D_WARNING, "user/sendemailtfamail could not be sent");
+    return -1;
+  }
+  r=psync_find_result(res, "result", PARAM_NUM)->num;
+  psync_free(res);
+  debug(D_NOTICE, "user/sendemailtfamail returned %lu", (unsigned long)r);
+  return (int)r;
+}
+
 char *generate_device_id(){
   psync_sql_res *q;
   unsigned char deviceidbin[16];
@@ -357,6 +405,13 @@ static psync_socket *get_connected_socket(){
       if (digest && !psync_setting_get_bool(_PS(usessl))){
         res=get_userinfo_user_pass(sock, user, pass, osversion, appversion, deviceid, devicestring);
       }
+      else if (psync_my_2fa_code[0] && !psync_my_2fa_token){
+        /* A code collected after 1022, which issued no token, so it belongs on the
+         * login call itself as emailtfacode. trustdevice is set so an accepted code
+         * also buys the next start of the client an e-mail-free login. */
+        res=get_login_user_pass_emailcode(sock, user, pass, psync_my_2fa_code,
+                                          osversion, appversion, deviceid, devicestring);
+      }
       else{
 	binparam params[]={P_STR("timeformat", "timestamp"),
                          P_STR("username", user),
@@ -415,6 +470,31 @@ static psync_socket *get_connected_socket(){
         psync_wait_status(PSTATUS_TYPE_AUTH, PSTATUS_AUTH_PROVIDED);
 	psync_socket_close(sock);
 	psync_free(res);
+        continue;
+      }
+
+      if (!psync_my_2fa_token && user && pass &&
+          (result==1022 || (psync_my_2fa_code[0] && (result==2012 || result==2074 || result==2092)))){
+        /* pCloud wants a code sent by e-mail. Nothing in the library can offer to
+         * send one: psync_tfa_send_nofification() and psync_tfa_send_sms() both
+         * refuse without a token, and there is no token. So request the mail here,
+         * while the socket is still open, then reuse the TFA prompt with the token
+         * left empty. The second arm covers a code that came back wrong, expired or
+         * already used -- pCloud codes are single-use, so a new one is mailed rather
+         * than asking the user to find a spent one. Only when no token exists: a
+         * token means the real two factor flow, which is handled above and below. */
+        debug(D_NOTICE, "login needs an e-mailed code (result %lu), requesting one", (unsigned long)result);
+        psync_dump_result(res);
+        psync_my_2fa_code_type=0;
+        psync_my_2fa_code[0]=0;
+        /* The digest exchange cannot carry a code, and a plaintext connection would
+         * otherwise pick it again and loop on the same answer. */
+        digest=0;
+        request_email_login_code(sock, user);
+        psync_set_status(PSTATUS_TYPE_AUTH, PSTATUS_AUTH_TFAREQ);
+        psync_wait_status(PSTATUS_TYPE_AUTH, PSTATUS_AUTH_PROVIDED);
+        psync_socket_close(sock);
+        psync_free(res);
         continue;
       }
 

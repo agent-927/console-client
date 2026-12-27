@@ -818,6 +818,11 @@ void psync_unlink();
 
 int psync_tfa_has_devices();
 int psync_tfa_type();
+/* Returns the TFA token issued by a 2297 login answer, or NULL when the server did
+ * not issue one. A NULL token means the code is expected as 'emailtfacode' on the
+ * login call itself rather than as 'code' on tfa_login, and that neither the SMS
+ * nor the notification sender can be used. */
+const char *psync_tfa_token();
 int psync_tfa_send_sms(char **country_code, char **phone_number);
 int psync_tfa_send_nofification(plogged_device_list_t **devices_list);
 plogged_device_list_t *psync_tfa_send_nofification_res();

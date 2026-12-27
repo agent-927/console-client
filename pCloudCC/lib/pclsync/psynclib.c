@@ -619,6 +619,10 @@ int psync_tfa_type() {
 	return psync_my_2fa_type;
 }
 
+const char *psync_tfa_token() {
+  return psync_my_2fa_token;
+}
+
 static void check_tfa_result(uint64_t result){
   if (result==2064){
     if (psync_status_get(PSTATUS_TYPE_AUTH)==PSTATUS_AUTH_TFAREQ){

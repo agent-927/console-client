@@ -260,7 +260,20 @@ static bool normalize_tfa_code(const std::string &input, std::string &out, int &
 }
 
 static void prompt_and_submit_tfa(bool request_code){
-  if (request_code){
+  /* A TFA token means the enrolled two factor flow: a code from an authenticator
+   * app, from a notification, from an SMS, or a recovery code, submitted to
+   * tfa_login. No token means pCloud answered 1022 and expects the code it mails
+   * through user/sendemailtfamail on the login call itself -- the library has
+   * already requested that mail, and there is no device to notify and no number to
+   * text. The two cases must not share a prompt, so they do not. */
+  bool email_code=(psync_tfa_token()==NULL);
+  std::string prompt="Enter login code (prefix with 'r:' for recovery code): ";
+  if (email_code){
+    std::cout << "A login code has been requested at the account's e-mail address." << std::endl
+              << "Codes are single-use, so enter the newest one." << std::endl;
+    prompt="Enter login code from e-mail: ";
+  }
+  else if (request_code){
     plogged_device_list_t *devs=NULL;
     int rc=psync_tfa_send_nofification(&devs);
     if (rc==0 && devs && devs->entrycnt>0){
@@ -288,7 +301,7 @@ static void prompt_and_submit_tfa(bool request_code){
   std::string code;
   int is_recovery=0;
   while (1){
-    std::cout << "Enter login code (prefix with 'r:' for recovery code): " << std::flush;
+    std::cout << prompt << std::flush;
     std::string line;
     if (!std::getline(std::cin, line)){
       std::cout << "No input available to read the login code from." << std::endl;
@@ -357,7 +370,10 @@ static void status_change(pstatus_t* status) {
   }
   else if (status->status==PSTATUS_TFA_REQUIRED){
     if (clib::pclsync_lib::get_lib().is_daemon())
-      daemon_fatal("TFA required but running as daemon; cannot prompt for code.");
+      daemon_fatal(psync_tfa_token()
+                   ? "Two factor code required but running as daemon; cannot prompt."
+                   : "An e-mailed login code is required but running as daemon; "
+                     "run once interactively with -p -s to authenticate.");
     prompt_and_submit_tfa(true);
   }
   else if (status->status==PSTATUS_BAD_TFA_CODE){
